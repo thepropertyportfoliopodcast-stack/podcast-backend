@@ -3,6 +3,106 @@ const catchAsync = require("../middleware/asyncHandler");
 const prisma = require("../config/database");
 const { create } = require("xmlbuilder2");
 const { encodeMediaUrl } = require("../utils/mediaUrl");
+const { createHash } = require("node:crypto");
+
+const publicArtworkUrl = (req, kind, uuid, sourceUrl) => {
+  const protocol = req.protocol === "https" ? "https" : "http";
+  const version = createHash("sha256").update(String(sourceUrl || "")).digest("hex").slice(0, 16);
+  const sourcePath = String(sourceUrl || "").split(/[?#]/, 1)[0];
+  const extension = sourcePath.match(/\.(?:jpe?g|png)$/i)?.[0] || "";
+  return `${protocol}://${req.get("host")}/rss/artwork/${kind}/${encodeURIComponent(uuid)}/${version}${extension}`;
+};
+
+const fetchArtworkSource = async (url, method) => {
+  let source;
+  try {
+    source = new URL(url);
+  } catch {
+    throw new Error("Podcast artwork URL is invalid.");
+  }
+  const host = source.hostname.toLowerCase();
+  if (source.protocol !== "https:" || (!host.endsWith(".amazonaws.com") && !host.endsWith(".backblazeb2.com"))) {
+    throw new Error("Podcast artwork must be hosted by the configured public image storage.");
+  }
+
+  const response = await fetch(source.toString(), {
+    method,
+    redirect: "follow",
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!response.ok) throw new Error(`Artwork storage returned HTTP ${response.status}.`);
+  const contentType = response.headers.get("content-type") || "";
+  if (!contentType.toLowerCase().startsWith("image/")) throw new Error("Artwork storage did not return an image.");
+
+  const modifiedAt = response.headers.get("last-modified")
+    || (Number.isFinite(Number(response.headers.get("x-bz-upload-timestamp")))
+      ? new Date(Number(response.headers.get("x-bz-upload-timestamp"))).toUTCString()
+      : null);
+  return { response, contentType, modifiedAt };
+};
+
+exports.getRssArtwork = catchAsync(async (req, res) => {
+  const { kind, uuid } = req.params;
+  let record;
+  if (kind === "podcast") {
+    record = await prisma.podcast.findUnique({
+      where: { uuid },
+      select: { thumbnail: true, createdAt: true, isDeleted: true },
+    });
+  } else if (kind === "episode") {
+    record = await prisma.episode.findUnique({
+      where: { uuid },
+      select: { thumbnail: true, createdAt: true, isDeleted: true, podcast: { select: { thumbnail: true } } },
+    });
+  } else {
+    return errorResponse(res, "Artwork not found", 404);
+  }
+
+  if (!record || record.isDeleted) return errorResponse(res, "Artwork not found", 404);
+  const sourceUrls = [...new Set([record.thumbnail, record.podcast?.thumbnail].filter(Boolean))];
+  if (!sourceUrls.length) return errorResponse(res, "Artwork not found", 404);
+
+  try {
+    let artwork;
+    let lastError;
+    for (const sourceUrl of sourceUrls) {
+      try {
+        artwork = await fetchArtworkSource(sourceUrl, req.method === "HEAD" ? "HEAD" : "GET");
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!artwork) throw lastError || new Error("Artwork is unavailable.");
+    const { response, contentType, modifiedAt: sourceModifiedAt } = artwork;
+    const sourceLength = Number(response.headers.get("content-length"));
+    if (Number.isSafeInteger(sourceLength) && sourceLength > 15 * 1024 * 1024) {
+      return errorResponse(res, "Artwork exceeds the supported size", 502);
+    }
+    const image = req.method === "HEAD" ? null : Buffer.from(await response.arrayBuffer());
+    if (image && image.length > 15 * 1024 * 1024) return errorResponse(res, "Artwork exceeds the supported size", 502);
+    res.status(200);
+    res.set({
+      "Content-Type": contentType,
+      "Content-Disposition": "inline",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "public, max-age=86400",
+    });
+    const modifiedAt = sourceModifiedAt || (record.createdAt instanceof Date ? record.createdAt.toUTCString() : null);
+    if (modifiedAt) res.set("Last-Modified", modifiedAt);
+    if (Number.isSafeInteger(sourceLength) && sourceLength > 0) res.set("Content-Length", String(sourceLength));
+    else if (image) res.set("Content-Length", String(image.length));
+    const etag = response.headers.get("etag");
+    const checksum = response.headers.get("x-bz-content-sha1");
+    if (etag) res.set("ETag", etag);
+    else if (checksum && !checksum.startsWith("unverified:")) res.set("ETag", `\"${checksum}\"`);
+    if (req.method === "HEAD") return res.end();
+    return res.end(image);
+  } catch (error) {
+    console.error("RSS artwork proxy failed:", error.message);
+    return errorResponse(res, "Artwork is temporarily unavailable", 502);
+  }
+});
 
 const escapeHtml = (value = "") =>
   value
@@ -119,9 +219,22 @@ exports.getpodcastLists = catchAsync(async (req, res) => {
 
   // ✅ Podcast artwork (cache-safe)
   if (podcast.thumbnail) {
+    const showArtworkUrl = publicArtworkUrl(req, "podcast", podcast.uuid, podcast.thumbnail);
+    feed
+      .ele("image")
+      .ele("url")
+      .txt(showArtworkUrl)
+      .up()
+      .ele("title")
+      .txt(podcast.name)
+      .up()
+      .ele("link")
+      .txt("https://thepropertyportfolio.com.au/episode")
+      .up()
+      .up();
     feed
       .ele("itunes:image")
-      .att("href", podcast.thumbnail)
+      .att("href", showArtworkUrl)
       .up();
   }
 
@@ -195,11 +308,12 @@ exports.getpodcastLists = catchAsync(async (req, res) => {
     item.ele("itunes:episode").txt(ep.episodeNumber || index + 1).up();
     item.ele("itunes:episodeType").txt("full").up();
 
-    // ✅ Episode artwork (cache-buster)
-    if (ep.thumbnail) {
+    // Podcast apps fetch artwork with HEAD requests; proxy it so storage metadata is exposed consistently.
+    const episodeArtwork = ep.thumbnail || podcast.thumbnail;
+    if (episodeArtwork) {
       item
         .ele("itunes:image")
-        .att("href", ep.thumbnail)
+        .att("href", publicArtworkUrl(req, "episode", ep.uuid, episodeArtwork))
         .up();
     }
 

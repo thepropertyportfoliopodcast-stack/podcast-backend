@@ -18,6 +18,7 @@ const hostEpisodeCardSelect = {
   websiteThumbnail: true,
   createdAt: true,
   topic: true,
+  categories: true,
   episodeNumber: true,
 };
 
