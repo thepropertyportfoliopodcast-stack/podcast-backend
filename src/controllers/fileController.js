@@ -190,8 +190,7 @@ exports.GetAllFiles = catchAsync(async (req, res) => {
     const distinctTopics = [...new Map(
       topics
         .flatMap(({ topic: legacyTopic, categories = [] }) => [
-          ...categories,
-          ...(legacyTopic ? legacyTopic.split(",") : []),
+          ...(categories.length ? categories : (legacyTopic ? [legacyTopic] : [])),
         ])
         .map((value) => String(value).trim())
         .filter(Boolean)

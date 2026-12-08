@@ -50,7 +50,17 @@ const parseStringArray = (value) => {
 };
 
 const normalizeCategories = (value) => {
-  const entries = Array.isArray(value) ? value : String(value ?? "").split(",");
+  let entries = Array.isArray(value) ? value : [];
+  if (!Array.isArray(value)) {
+    const rawValue = String(value ?? "").trim();
+    if (!rawValue) return [];
+    try {
+      const parsed = JSON.parse(rawValue);
+      entries = Array.isArray(parsed) ? parsed : [rawValue];
+    } catch {
+      entries = [rawValue];
+    }
+  }
   const unique = new Map();
   entries.forEach((entry) => {
     const category = String(entry).trim();
